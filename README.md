@@ -1,2 +1,2 @@
-# us-b2r
-Gästeportal us-b2r.com
+# literatur-news
+Literatur New aus allen Ländern

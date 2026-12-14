@@ -1,0 +1,582 @@
+/**
+ * Cloudflare Worker „autoren-api" – Autorenseiten für Lesezeichen (eu-b2r.com, db2r.de)
+ *
+ * Was er macht:
+ *  - Autorinnen und Autoren richten in der Autoren-App ihre Seite selbst ein (Registrierung → Zugangsschlüssel).
+ *  - Die App speichert und veröffentlicht die Seite, lädt Cover und Fotos hoch.
+ *  - Testphase 30 Tage, danach nur sichtbar, solange „bezahlt bis" in der Zukunft liegt.
+ *    Ist das Datum abgelaufen oder das Konto gesperrt, ist die Seite automatisch offline
+ *    und die App kann nicht mehr veröffentlichen. Die Daten bleiben erhalten (Reaktivierung möglich).
+ *  - Verwaltung (Freischalten, Sperren, „bezahlt bis", neuer Schlüssel) über admin-autoren.html.
+ *
+ * Einrichten (einmalig, im Cloudflare-Dashboard):
+ *  1. Workers & Pages → Create → Worker, Name „autoren-api", diesen Code einfügen, Deploy.
+ *  2. Storage & Databases → KV → Create namespace „AUTOREN".
+ *  3. Worker → Settings → Bindings → KV namespace: Variable name AUTOREN → Namespace AUTOREN.
+ *  4. Worker → Settings → Variables and Secrets → Secret ADMIN_KEY (langes eigenes Passwort, nur für die Verwaltung).
+ *  Optional: TEST_TAGE (Standard 30), ZAHLUNG_SECRET (für spätere automatische Zahlungsmeldungen).
+ *
+ * Automatische Zahlung (Stripe):
+ *  - Secret STRIPE_WEBHOOK_SECRET (beginnt mit whsec_…), Webhook-Ziel https://autoren-api.friesh.workers.dev/stripe
+ *    mit den Ereignissen checkout.session.completed und invoice.paid.
+ *  - Optional Variable JAHR_AB_CENT (Standard 5000): Einmalzahlungen ab diesem Betrag zählen als 1 Jahr, sonst 1 Monat.
+ *
+ * E-Mails (Brevo):
+ *  - Secret BREVO_KEY (API-Schlüssel von brevo.com), Variable MAIL_ABSENDER (bei Brevo bestätigte Absenderadresse).
+ *  - Trigger events → Cron: täglich, z. B. „0 6 * * *“ (07:00 Uhr Winterzeit) für Erinnerungen und Nachrichten.
+ *  Ohne BREVO_KEY wird keine Mail verschickt, alles andere läuft normal.
+ *
+ * Pakete:
+ *  - Basis: eigene Autorenseite. Plus: zusätzlich Handschrift-Erkennung, KI-Textvorschläge, Nachrichten per E-Mail.
+ *  - In der Testphase ist alles freigeschaltet. Danach Plus über Aktivierungscodes (Verwaltung → Codes erzeugen)
+ *    oder in der Verwaltung von Hand („Plus bis“).
+ *  - Optional: KI_URL (Standard: blue-lagune-proxy), KI_LIMIT (KI-Aufrufe je Konto und Tag, Standard 80).
+ */
+
+const TEST_TAGE_STD = 30;
+const MAX_SEITE = 300 * 1024;       // Seite als JSON
+const MAX_BILD = 800 * 1024;        // ein Bild
+const MAX_BILDER = 40;              // Bilder je Konto
+const RESERVIERT = new Set(["admin", "api", "app", "autor", "autoren", "neu", "test", "beispiel-lena-duenberg", "impressum", "datenschutz", "lesezeichen", "eu-b2r", "db2r", "hilfe", "login"]);
+const ERLAUBT = /^https?:\/\/(([a-z0-9-]+\.)*(eu-b2r\.com|db2r\.de|[a-z]{1,4}b2r\.[a-z]{2,3})|friesh-stack\.github\.io)$|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+
+const tag = () => new Date().toISOString().slice(0, 10);
+const plusTage = (d, n) => new Date(Date.parse(d + "T00:00:00Z") + n * 864e5).toISOString().slice(0, 10);
+const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+async function sha(s) { return b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))); }
+function gleich(a, b) { if (!a || !b || a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i); return r === 0; }
+
+function cors(req) {
+  const o = req.headers.get("Origin") || "";
+  return {
+    "Access-Control-Allow-Origin": ERLAUBT.test(o) ? o : "https://eu-b2r.com",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Key",
+    "Access-Control-Max-Age": "86400",
+    "Vary": "Origin",
+  };
+}
+const json = (req, d, status = 200, extra = {}) => new Response(JSON.stringify(d), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...cors(req), ...extra } });
+const fehler = (req, status, code, text) => json(req, { fehler: code, text }, status);
+
+/* ---------- Status ---------- */
+function status(k) {
+  if (!k) return "unbekannt";
+  if (k.status === "gesperrt") return "gesperrt";
+  const ende = [k.test_bis, k.bezahlt_bis].filter(Boolean).sort().pop() || "";
+  return ende >= tag() ? (k.bezahlt_bis && k.bezahlt_bis >= tag() ? "aktiv" : "test") : "abgelaufen";
+}
+const sichtbar = k => ["aktiv", "test"].includes(status(k));
+const plusAktiv = k => sichtbar(k) && (status(k) === "test" || !!(k.plus_bis && k.plus_bis >= tag()));
+const kontoOeffentlich = k => ({ slug: k.slug, name: k.name, status: status(k), test_bis: k.test_bis, bezahlt_bis: k.bezahlt_bis || null, plus_bis: k.plus_bis || null, plus: plusAktiv(k), erstellt: k.erstellt });
+
+/* ---------- Bereinigen (nur erlaubte Felder, Längen begrenzt, nur https-Links) ---------- */
+const S = (v, n) => String(v ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "").trim().slice(0, n);
+const U = v => { const s = S(v, 500); return /^https:\/\/[^\s"<>]+$/i.test(s) ? s : ""; };
+const D = v => /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/.test(String(v || "")) ? String(v) : "";
+function bereinigen(x, slug, basis) {
+  x = x && typeof x === "object" ? x : {};
+  const bild = v => { const u = U(v); return u.startsWith(basis + "/bild/" + slug + "/") || /^https:\/\//.test(u) ? u : ""; };
+  return {
+    id: slug,
+    name: S(x.name, 120), ort: S(x.ort, 120), sprache: S(x.sprache, 5), kurz: S(x.kurz, 300), bio: S(x.bio, 2500),
+    web: U(x.web), foto: bild(x.foto),
+    werke: (Array.isArray(x.werke) ? x.werke : []).slice(0, 30).map(w => ({
+      titel: S(w.titel, 200), untertitel: S(w.untertitel, 200), status: S(w.status, 60), art: S(w.art, 60), jahr: S(w.jahr, 10),
+      seiten: S(w.seiten, 10), verlag: S(w.verlag, 120), isbn: S(w.isbn, 20), cover: bild(w.cover), text: S(w.text, 900),
+      beschreibung: S(w.beschreibung, 4000), satz: S(w.satz, 300), leseprobe: S(w.leseprobe, 12000),
+      shops: (Array.isArray(w.shops) ? w.shops : []).slice(0, 6).map(s => ({ name: S(s.name, 60), url: U(s.url) })).filter(s => s.url),
+      ebook: { preis: S(w.ebook && w.ebook.preis, 20), url: U(w.ebook && w.ebook.url), formate: S(w.ebook && w.ebook.formate, 40) },
+    })).filter(w => w.titel),
+    beitraege: (Array.isArray(x.beitraege) ? x.beitraege : []).slice(0, 60).map(b => ({ id: S(b.id, 40), datum: D(b.datum), titel: S(b.titel, 200), text: S(b.text, 15000), bild: bild(b.bild) })).filter(b => b.titel || b.text),
+    lesungen: (Array.isArray(x.lesungen) ? x.lesungen : []).slice(0, 60).map(l => ({ datum: D(l.datum), ort: S(l.ort, 160), titel: S(l.titel, 200), link: U(l.link) })).filter(l => l.datum),
+    ki: !!x.ki,
+  };
+}
+
+/* ---------- Konto aus Schlüssel ---------- */
+async function konto(req, env) {
+  const m = (req.headers.get("Authorization") || "").match(/^Bearer\s+([A-Za-z0-9_-]{20,100})$/);
+  if (!m) return null;
+  const [slug] = m[1].split("_");
+  const k = await env.AUTOREN.get("konto:" + slug, "json");
+  if (!k) return null;
+  return gleich(await sha(m[1]), k.hash) ? k : null;
+}
+async function neuerSchluessel(slug) {
+  const roh = new Uint8Array(24); crypto.getRandomValues(roh);
+  const s = slug + "_" + b64url(roh).replace(/_/g, "x");
+  return { schluessel: s, hash: await sha(s) };
+}
+
+async function zaehlen(env, slug) {
+  const key = "aufrufe:" + slug + ":" + tag().slice(0, 7);
+  const n = parseInt(await env.AUTOREN.get(key) || "0", 10) + 1;
+  await env.AUTOREN.put(key, String(n), { expirationTtl: 60 * 60 * 24 * 400 });
+}
+async function aufrufe(env, slug) {
+  const out = {};
+  const l = await env.AUTOREN.list({ prefix: "aufrufe:" + slug + ":" });
+  for (const k of l.keys) out[k.name.split(":")[2]] = parseInt(await env.AUTOREN.get(k.name) || "0", 10);
+  return out;
+}
+
+/* ---------- bezahlt bis ---------- */
+function bisSetzen(k, datum) { if (datum && (!k.bezahlt_bis || datum > k.bezahlt_bis)) k.bezahlt_bis = datum; }
+function plusMonate(k, monate, feld = "bezahlt_bis") {
+  const ab = [k[feld], tag()].filter(Boolean).sort().pop();
+  const d = new Date(ab + "T00:00:00Z"); d.setUTCMonth(d.getUTCMonth() + monate);
+  k[feld] = d.toISOString().slice(0, 10);
+}
+const CODE_ZEICHEN = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function neuerCode() {
+  const r = crypto.getRandomValues(new Uint8Array(8));
+  const z = [...r].map(b => CODE_ZEICHEN[b % CODE_ZEICHEN.length]).join("");
+  return "LZ-" + z.slice(0, 4) + "-" + z.slice(4);
+}
+const datumDe = d => d ? d.slice(8, 10) + "." + d.slice(5, 7) + "." + d.slice(0, 4) : "";
+
+/* ---------- E-Mail über Brevo ---------- */
+const esc = t => String(t ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+async function mail(env, an, name, betreff, absaetze, knopf) {
+  if (!env.BREVO_KEY || !env.MAIL_ABSENDER || !an) return false;
+  const text = absaetze.join("\n\n") + (knopf ? "\n\n" + knopf.text + ": " + knopf.url : "");
+  const html = '<div style="font-family:Arial,sans-serif;font-size:16px;line-height:1.55;color:#14201d;max-width:560px">'
+    + '<div style="background:#17423b;color:#fff;padding:14px 18px;border-radius:12px 12px 0 0;font:700 18px Georgia,serif">Lesezeichen</div>'
+    + '<div style="border:1px solid #dfe5e1;border-top:0;border-radius:0 0 12px 12px;padding:18px">'
+    + absaetze.map(a => '<p style="margin:0 0 14px">' + esc(a).replace(/\n/g, "<br>") + "</p>").join("")
+    + (knopf ? '<p><a href="' + esc(knopf.url) + '" style="display:inline-block;background:#e9a42a;color:#14201d;font-weight:700;padding:10px 16px;border-radius:999px;text-decoration:none">' + esc(knopf.text) + "</a></p>" : "")
+    + '<p style="font-size:13px;color:#56645f;margin-top:22px">Lesezeichen · Hans Fries · Im Dünenwald 4a · 18586 Ostseebad Mönchgut</p></div></div>';
+  const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+    method: "POST", headers: { "api-key": env.BREVO_KEY, "Content-Type": "application/json", "Accept": "application/json" },
+    body: JSON.stringify({ sender: { name: "Lesezeichen", email: env.MAIL_ABSENDER }, to: [{ email: an, name: name || an }], subject: betreff, textContent: text, htmlContent: html }),
+  }).catch(() => null);
+  return !!(r && r.ok);
+}
+const SEITE = k => "https://" + (k.host || "eu-b2r.com") + "/autor/" + k.slug;
+const APP = k => "https://" + (k.host || "eu-b2r.com") + "/autoren-app.html";
+const istDe = k => (k.sprache || "de") === "de";
+const T = (k, de, en) => istDe(k) ? de : en;
+
+async function mailWillkommen(env, k, schluessel) {
+  return mail(env, k.email, k.name, T(k, "Ihre Autorenseite ist online", "Your author page is online"), [
+    T(k, "Hallo " + k.name + ",", "Hello " + k.name + ","),
+    T(k, "Ihre Autorenseite ist eingerichtet: " + SEITE(k), "Your author page is set up: " + SEITE(k)),
+    T(k, "Sie können sie bis zum " + datumDe(k.test_bis) + " kostenlos testen. Die Testphase endet von selbst – es entstehen keine Kosten, wenn Sie nichts tun.",
+         "You can try it free until " + k.test_bis + ". The trial ends by itself – nothing is charged if you do nothing."),
+    T(k, "Ihr Zugangsschlüssel (für weitere Geräte, bitte gut aufbewahren):\n" + schluessel, "Your access key (for other devices, please keep it safe):\n" + schluessel),
+  ], { text: T(k, "Autoren-App öffnen", "Open the author app"), url: APP(k) });
+}
+async function mailBezahlt(env, k) {
+  return mail(env, k.email, k.name, T(k, "Zahlung erhalten – danke!", "Payment received – thank you!"), [
+    T(k, "Hallo " + k.name + ",", "Hello " + k.name + ","),
+    T(k, "vielen Dank, Ihre Zahlung ist eingegangen. Ihre Autorenseite ist bis zum " + datumDe(k.bezahlt_bis) + " freigeschaltet.", "thank you, your payment has arrived. Your author page is active until " + k.bezahlt_bis + "."),
+  ], { text: T(k, "Zur Seite", "View page"), url: SEITE(k) });
+}
+
+/* ---------- Stripe ---------- */
+async function hmacHex(schluessel, text) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(schluessel), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return [...new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+async function stripePruefen(env, kopf, roh) {
+  if (!env.STRIPE_WEBHOOK_SECRET || !kopf) return false;
+  const teile = Object.create(null), v1 = [];
+  for (const p of kopf.split(",")) { const [a, b] = p.split("="); if (a === "v1") v1.push(b); else teile[a] = b; }
+  const t = parseInt(teile.t || "0", 10);
+  if (!t || Math.abs(Date.now() / 1000 - t) > 300) return false;
+  const soll = await hmacHex(env.STRIPE_WEBHOOK_SECRET, t + "." + roh);
+  return v1.some(x => gleich(x, soll));
+}
+const tagAus = sek => new Date(sek * 1000).toISOString().slice(0, 10);
+async function stripeEreignis(env, ev) {
+  const o = (ev.data && ev.data.object) || {};
+  if (ev.type === "checkout.session.completed") {
+    const slug = S(o.client_reference_id, 40).toLowerCase();
+    const k = slug && await env.AUTOREN.get("konto:" + slug, "json");
+    if (!k) return "kein_konto";
+    if (o.customer) { k.stripe_kunde = o.customer; await env.AUTOREN.put("kunde:" + o.customer, slug); }
+    if (o.mode === "subscription") {
+      const offen = o.customer && await env.AUTOREN.get("offen:" + o.customer);
+      if (offen) { bisSetzen(k, offen); await env.AUTOREN.delete("offen:" + o.customer); }
+      else bisSetzen(k, plusTage(tag(), 3));   // vorläufig, bis invoice.paid das genaue Datum liefert
+    } else {
+      plusMonate(k, (o.amount_total || 0) >= parseInt(env.JAHR_AB_CENT || "5000", 10) ? 12 : 1);
+    }
+    if (k.status === "gesperrt" && k.sperrgrund === "zahlung") k.status = "ok";
+    await env.AUTOREN.put("konto:" + slug, JSON.stringify(k));
+    await mailBezahlt(env, k);
+    return "ok";
+  }
+  if (ev.type === "invoice.paid" || ev.type === "invoice.payment_succeeded") {
+    const zeile = o.lines && o.lines.data && o.lines.data[0];
+    const ende = zeile && zeile.period && zeile.period.end ? plusTage(tagAus(zeile.period.end), 2) : null;
+    if (!ende || !o.customer) return "ohne_zeitraum";
+    const slug = await env.AUTOREN.get("kunde:" + o.customer);
+    if (!slug) { await env.AUTOREN.put("offen:" + o.customer, ende, { expirationTtl: 60 * 60 * 24 * 3 }); return "vorgemerkt"; }
+    const k = await env.AUTOREN.get("konto:" + slug, "json");
+    if (!k) return "kein_konto";
+    const vorher = k.bezahlt_bis;
+    bisSetzen(k, ende);
+    await env.AUTOREN.put("konto:" + slug, JSON.stringify(k));
+    if (o.billing_reason === "subscription_cycle" && k.bezahlt_bis !== vorher) await mailBezahlt(env, k);
+    return "ok";
+  }
+  return "ignoriert";
+}
+
+/* ---------- Nachrichten-Zusammenfassung ---------- */
+async function abmeldeLink(env, k) { return (env.API_URL || "https://autoren-api.friesh.workers.dev") + "/abmelden?slug=" + k.slug + "&t=" + (await hmacHex(env.ADMIN_KEY || "x", "abmelden:" + k.slug)).slice(0, 32); }
+function nachrichtenFuer(k, NEWS, TERM) {
+  const n = k.nachrichten || {}, tage = n.haeufigkeit === "woechentlich" ? 7 : 1, ab = Date.now() - tage * 864e5 - 36e5;
+  const kw = (n.stichworte || []).map(x => x.toLowerCase()), seen = new Set();
+  const it = NEWS.filter(x => new Date(x.datum).getTime() >= ab && ((n.laender || []).includes(x.land) || (n.international && x.international)) && (!kw.length || kw.some(w => (x.titel || "").toLowerCase().includes(w))))
+    .sort((a, b) => new Date(b.datum) - new Date(a.datum))
+    .filter(x => { const s = (x.titel || "").toLowerCase().slice(0, 70); if (seen.has(s)) return false; seen.add(s); return true; }).slice(0, 25);
+  const heute = tag(), bis = plusTage(heute, 30);
+  const te = n.termine ? TERM.filter(e => (n.laender || []).includes(e.land) && (e.bis || e.von || "") >= heute && (e.von || "") <= bis).slice(0, 8) : [];
+  return { it, te };
+}
+async function mailNachrichten(env, k, it, te) {
+  const z = it.map(x => "• " + x.titel + " (" + (x.quelle || "") + ")\n  " + x.link);
+  const t = te.map(e => "• " + datumDe(e.von) + (e.bis && e.bis !== e.von ? "–" + datumDe(e.bis) : "") + "  " + e.name + (e.stadt ? ", " + e.stadt : ""));
+  const w = (k.nachrichten || {}).haeufigkeit === "woechentlich";
+  return mail(env, k.email, k.name, T(k, w ? "Ihre Literatur-Nachrichten der Woche" : "Ihre Literatur-Nachrichten von heute", w ? "Your literary news of the week" : "Your literary news today"), [
+    T(k, "Hallo " + k.name + ", hier sind die Meldungen zu Ihrer Auswahl:", "Hello " + k.name + ", here is the news for your selection:"),
+    z.join("\n\n"),
+    ...(t.length ? [T(k, "Demnächst:", "Coming up:") + "\n" + t.join("\n")] : []),
+    T(k, "Auswahl ändern: Autoren-App → Nachrichten. Keine E-Mails mehr: ", "Change your selection: author app → News. No more e-mails: ") + await abmeldeLink(env, k),
+  ], { text: T(k, "Alle Nachrichten in der App", "All news in the app"), url: APP(k) });
+}
+
+/* ---------- täglicher Lauf (Cron) ---------- */
+async function taeglich(env) {
+  const heute = tag(), montag = new Date().getUTCDay() === 1, bericht = { konten: 0, testende: 0, pausiert: 0, nachrichten: 0, mails: !!env.BREVO_KEY };
+  let NEWS = [], TERM = [];
+  const seite = env.SEITE_URL || "https://eu-b2r.com";
+  try { NEWS = ((await (await fetch(seite + "/news.json", { cf: { cacheTtl: 300 } })).json()).meldungen) || []; } catch (e) {}
+  try { TERM = ((await (await fetch(seite + "/termine.json")).json()).termine) || []; } catch (e) {}
+  let cursor;
+  do {
+    const l = await env.AUTOREN.list({ prefix: "konto:", cursor });
+    for (const key of l.keys) {
+      const k = await env.AUTOREN.get(key.name, "json"); if (!k) continue;
+      bericht.konten++;
+      let geaendert = false;
+      const st = status(k);
+      // Test endet in 5 Tagen (nur ohne Zahlung)
+      if (st === "test" && k.test_bis && k.test_bis <= plusTage(heute, 5) && k.mail_testende !== k.test_bis) {
+        const ok = await mail(env, k.email, k.name, T(k, "Ihre Testphase endet am " + datumDe(k.test_bis), "Your trial ends on " + k.test_bis), [
+          T(k, "Hallo " + k.name + ",", "Hello " + k.name + ","),
+          T(k, "Ihre kostenlose Testphase für " + SEITE(k) + " endet am " + datumDe(k.test_bis) + ". Danach wird die Seite pausiert – Ihre Daten bleiben erhalten.", "Your free trial for " + SEITE(k) + " ends on " + k.test_bis + ". After that the page is paused – your data is kept."),
+          T(k, "Wenn Ihre Seite online bleiben soll, schließen Sie in der Autoren-App unter „Meine Seite“ das Abo ab.", "To keep your page online, take out the subscription in the author app under “My page”."),
+        ], { text: T(k, "Abo abschließen", "Subscribe"), url: APP(k) });
+        if (ok) { k.mail_testende = k.test_bis; geaendert = true; bericht.testende++; }
+      }
+      // gerade abgelaufen
+      const ende = [k.test_bis, k.bezahlt_bis].filter(Boolean).sort().pop();
+      if (st === "abgelaufen" && ende && ende >= plusTage(heute, -3) && k.mail_pausiert !== ende) {
+        const ok = await mail(env, k.email, k.name, T(k, "Ihre Autorenseite ist pausiert", "Your author page is paused"), [
+          T(k, "Hallo " + k.name + ",", "Hello " + k.name + ","),
+          T(k, "Ihre Autorenseite ist seit dem " + datumDe(plusTage(ende, 1)) + " pausiert und für Leser nicht sichtbar. Ihre Daten bleiben erhalten – nach der Zahlung ist die Seite sofort wieder online.", "Your author page has been paused since " + plusTage(ende, 1) + " and is not visible to readers. Your data is kept – after payment it is back online immediately."),
+        ], { text: T(k, "Seite wieder freischalten", "Reactivate page"), url: APP(k) });
+        if (ok) { k.mail_pausiert = ende; geaendert = true; bericht.pausiert++; }
+      }
+      // Nachrichten
+      const n = k.nachrichten;
+      if (n && n.email && plusAktiv(k) && (n.haeufigkeit !== "woechentlich" || montag) && k.mail_nachrichten !== heute && NEWS.length) {
+        const { it, te } = nachrichtenFuer(k, NEWS, TERM);
+        if (it.length && await mailNachrichten(env, k, it, te)) { k.mail_nachrichten = heute; geaendert = true; bericht.nachrichten++; }
+      }
+      if (geaendert) await env.AUTOREN.put(key.name, JSON.stringify(k));
+    }
+    cursor = l.list_complete ? null : l.cursor;
+  } while (cursor);
+  await env.AUTOREN.put("lauf:letzter", JSON.stringify({ zeit: new Date().toISOString(), ...bericht }));
+  return bericht;
+}
+
+export default {
+  async fetch(req, env) {
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors(req) });
+    if (!env.AUTOREN) return fehler(req, 500, "kv_fehlt", "KV-Bindung AUTOREN fehlt");
+    const url = new URL(req.url), p = url.pathname.replace(/\/+$/, "") || "/", basis = url.origin;
+    try {
+      /* ----- öffentlich ----- */
+      if (req.method === "GET" && p === "/") return json(req, { dienst: "autoren-api", ok: true });
+
+      if (req.method === "GET" && p === "/frei") {
+        const s = S(url.searchParams.get("slug"), 40).toLowerCase();
+        const ok = /^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/.test(s) && !RESERVIERT.has(s) && !(await env.AUTOREN.get("konto:" + s));
+        return json(req, { slug: s, frei: ok });
+      }
+
+      if (req.method === "POST" && p === "/registrieren") {
+        const ip = req.headers.get("CF-Connecting-IP") || "x", rl = "rl:" + ip + ":" + tag();
+        const n = parseInt(await env.AUTOREN.get(rl) || "0", 10);
+        if (n >= 5) return fehler(req, 429, "zu_oft", "Zu viele Registrierungen heute.");
+        const b = await req.json().catch(() => ({}));
+        const slug = S(b.slug, 40).toLowerCase(), name = S(b.name, 120), email = S(b.email, 160);
+        if (!/^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/.test(slug) || RESERVIERT.has(slug)) return fehler(req, 400, "slug", "Adresse ungültig.");
+        if (!name) return fehler(req, 400, "name", "Name fehlt.");
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return fehler(req, 400, "email", "E-Mail ungültig.");
+        if (!b.agb) return fehler(req, 400, "agb", "Bedingungen nicht bestätigt.");
+        if (await env.AUTOREN.get("konto:" + slug)) return fehler(req, 409, "vergeben", "Adresse ist schon vergeben.");
+        const { schluessel, hash } = await neuerSchluessel(slug);
+        const testTage = parseInt(env.TEST_TAGE || TEST_TAGE_STD, 10);
+        const herkunft = (req.headers.get("Origin") || "").replace(/^https?:\/\//, "").toLowerCase();
+        const host = /^([a-z0-9-]+\.)*([a-z-]*b2r\.[a-z]{2,3})$/.test(herkunft) ? herkunft.replace(/^www\./, "") : "eu-b2r.com";
+        const sprache = /^(de|en|it|fr|es|da|sv|no)$/.test(b.sprache || "") ? b.sprache : "de";
+        const k = { slug, name, email, hash, erstellt: tag(), test_bis: plusTage(tag(), testTage), bezahlt_bis: null, status: "ok", bilder: 0, sprache, host };
+        await env.AUTOREN.put("konto:" + slug, JSON.stringify(k));
+        await env.AUTOREN.put(rl, String(n + 1), { expirationTtl: 60 * 60 * 26 });
+        await mailWillkommen(env, k, schluessel).catch(() => false);
+        return json(req, { ok: true, schluessel, konto: kontoOeffentlich(k) }, 201);
+      }
+
+      let m;
+      if (req.method === "GET" && (m = p.match(/^\/seite\/([a-z0-9-]{3,40})$/))) {
+        const k = await env.AUTOREN.get("konto:" + m[1], "json");
+        if (!k) return fehler(req, 404, "unbekannt", "Keine Seite.");
+        if (!sichtbar(k)) return json(req, { fehler: "inaktiv", status: status(k) === "gesperrt" ? "gesperrt" : "pausiert", name: k.name }, 410);
+        const s = await env.AUTOREN.get("seite:" + m[1], "json");
+        if (!s) return fehler(req, 404, "leer", "Noch nichts veröffentlicht.");
+        if (url.searchParams.get("zaehlen") !== "0") await zaehlen(env, m[1]);
+        return json(req, s, 200, { "Cache-Control": "public, max-age=60" });
+      }
+
+      if (req.method === "GET" && p === "/liste") {
+        const out = [];
+        let cursor;
+        do {
+          const l = await env.AUTOREN.list({ prefix: "konto:", cursor });
+          for (const key of l.keys) {
+            const k = await env.AUTOREN.get(key.name, "json");
+            if (!k || !sichtbar(k)) continue;
+            const s = await env.AUTOREN.get("seite:" + k.slug, "json");
+            if (!s) continue;
+            out.push({ id: k.slug, name: s.name, ort: s.ort, kurz: s.kurz, werke: (s.werke || []).slice(0, 1).map(w => ({ titel: w.titel, cover: w.cover, art: w.art })), anzahl: (s.werke || []).length, aktualisiert: s.aktualisiert });
+          }
+          cursor = l.list_complete ? null : l.cursor;
+        } while (cursor);
+        return json(req, { autoren: out }, 200, { "Cache-Control": "public, max-age=120" });
+      }
+
+      if (req.method === "GET" && (m = p.match(/^\/bild\/([a-z0-9-]{3,40})\/([a-z0-9]{6,40})$/))) {
+        const { value, metadata } = await env.AUTOREN.getWithMetadata("bild:" + m[1] + ":" + m[2], "arrayBuffer");
+        if (!value) return new Response("nicht gefunden", { status: 404, headers: cors(req) });
+        return new Response(value, { headers: { "Content-Type": (metadata && metadata.typ) || "image/jpeg", "Cache-Control": "public, max-age=31536000, immutable", ...cors(req) } });
+      }
+
+      if (req.method === "POST" && p === "/stripe") {
+        const roh = await req.text();
+        if (!(await stripePruefen(env, req.headers.get("Stripe-Signature"), roh))) return fehler(req, 400, "signatur", "Signatur ungültig.");
+        let ev; try { ev = JSON.parse(roh); } catch (e) { return fehler(req, 400, "json", "Ungültige Daten."); }
+        if (ev.id && await env.AUTOREN.get("stripe:" + ev.id)) return json(req, { ok: true, doppelt: true });
+        const ergebnis = await stripeEreignis(env, ev);
+        if (ev.id) await env.AUTOREN.put("stripe:" + ev.id, ergebnis, { expirationTtl: 60 * 60 * 24 * 7 });
+        return json(req, { ok: true, ergebnis });
+      }
+
+      if (req.method === "GET" && p === "/abmelden") {
+        const slug = S(url.searchParams.get("slug"), 40), t = S(url.searchParams.get("t"), 64);
+        const k = slug && await env.AUTOREN.get("konto:" + slug, "json");
+        const seite = (titel, text) => new Response('<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + titel + '</title><body style="font:17px/1.6 system-ui,sans-serif;max-width:560px;margin:12vh auto;padding:0 20px"><h1 style="font-family:Georgia,serif">' + titel + "</h1><p>" + text + "</p></body>", { headers: { "Content-Type": "text/html; charset=utf-8" } });
+        if (!k || !gleich(t, (await hmacHex(env.ADMIN_KEY || "x", "abmelden:" + slug)).slice(0, 32))) return seite("Link ungültig", "Dieser Abmeldelink ist nicht gültig. / This link is not valid.");
+        k.nachrichten = { ...(k.nachrichten || {}), email: false };
+        await env.AUTOREN.put("konto:" + slug, JSON.stringify(k));
+        return seite("Abgemeldet / Unsubscribed", "Sie erhalten keine Nachrichten-E-Mails mehr. Wichtige Hinweise zu Ihrem Konto (z. B. Ende der Testphase) bekommen Sie weiterhin.<br><br>You will no longer receive news e-mails. Important account notices (e.g. end of trial) will still be sent.");
+      }
+
+      if (req.method === "POST" && p === "/melden") {
+        const b = await req.json().catch(() => ({}));
+        const slug = S(b.slug, 40), grund = S(b.grund, 1000);
+        if (!slug || !grund) return fehler(req, 400, "daten", "Angaben fehlen.");
+        await env.AUTOREN.put("meldung:" + Date.now() + ":" + slug, JSON.stringify({ slug, grund, datum: new Date().toISOString() }), { expirationTtl: 60 * 60 * 24 * 180 });
+        return json(req, { ok: true });
+      }
+
+      /* ----- mit Zugangsschlüssel ----- */
+      if (["/konto", "/konto/einstellungen", "/konto/code", "/seite", "/bild", "/ki"].includes(p) || p.startsWith("/bild/")) {
+        const k = await konto(req, env);
+        if (!k) return fehler(req, 401, "schluessel", "Zugangsschlüssel ungültig.");
+
+        if (req.method === "GET" && p === "/konto") return json(req, { konto: kontoOeffentlich(k), aufrufe: await aufrufe(env, k.slug), nachrichten: k.nachrichten || null });
+
+        /* Nachrichten-Wünsche (Regionen, Themen, täglich/wöchentlich) – für die App und einen späteren E-Mail-Versand */
+        if (req.method === "PUT" && p === "/konto/einstellungen") {
+          const b = await req.json().catch(() => ({}));
+          const n = b.nachrichten || {};
+          k.nachrichten = {
+            laender: (Array.isArray(n.laender) ? n.laender : []).slice(0, 12).map(x => S(x, 4).toUpperCase()).filter(Boolean),
+            international: !!n.international,
+            stichworte: (Array.isArray(n.stichworte) ? n.stichworte : []).slice(0, 20).map(x => S(x, 40)).filter(Boolean),
+            termine: !!n.termine,
+            haeufigkeit: n.haeufigkeit === "woechentlich" ? "woechentlich" : "taeglich",
+            email: !!n.email,
+          };
+          await env.AUTOREN.put("konto:" + k.slug, JSON.stringify(k));
+          return json(req, { ok: true, nachrichten: k.nachrichten });
+        }
+
+        /* Aktivierungscode einlösen */
+        if (req.method === "POST" && p === "/konto/code") {
+          const vk = "codeversuch:" + k.slug + ":" + tag(), nv = parseInt(await env.AUTOREN.get(vk) || "0", 10);
+          if (nv >= 10) return fehler(req, 429, "zu_oft", "Zu viele Versuche heute.");
+          await env.AUTOREN.put(vk, String(nv + 1), { expirationTtl: 60 * 60 * 26 });
+          const b = await req.json().catch(() => ({}));
+          const code = S(b.code, 20).toUpperCase().replace(/[^A-Z0-9]/g, "").replace(/^LZ/, "");
+          const key = "code:LZ-" + code.slice(0, 4) + "-" + code.slice(4, 8);
+          const c = code.length === 8 && await env.AUTOREN.get(key, "json");
+          if (!c || c.genutzt) return fehler(req, 404, "code", "Code ungültig oder schon benutzt.");
+          const monate = Math.min(24, Math.max(1, parseInt(c.monate || 1, 10)));
+          plusMonate(k, monate, "bezahlt_bis");
+          if (c.paket !== "basis") plusMonate(k, monate, "plus_bis");
+          c.genutzt = k.slug; c.am = new Date().toISOString();
+          await env.AUTOREN.put(key, JSON.stringify(c));
+          await env.AUTOREN.put("konto:" + k.slug, JSON.stringify(k));
+          return json(req, { ok: true, paket: c.paket || "plus", monate, konto: kontoOeffentlich(k) });
+        }
+
+        /* KI-Funktionen (Handschrift, Textvorschläge) – nur mit Plus bzw. in der Testphase */
+        if (req.method === "POST" && p === "/ki") {
+          if (!plusAktiv(k)) return fehler(req, 402, "plus", "Nur im Plus-Paket.");
+          const lk = "ki:" + k.slug + ":" + tag(), nk = parseInt(await env.AUTOREN.get(lk) || "0", 10);
+          if (nk >= parseInt(env.KI_LIMIT || "80", 10)) return fehler(req, 429, "ki_limit", "Tageslimit erreicht.");
+          const roh = await req.text();
+          if (roh.length > 4 * 1024 * 1024) return fehler(req, 413, "gross", "Anfrage zu groß.");
+          let x; try { x = JSON.parse(roh); } catch (e) { return fehler(req, 400, "json", "Ungültige Daten."); }
+          if (!Array.isArray(x.messages) || !x.messages.length) return fehler(req, 400, "daten", "Keine Nachricht.");
+          const an = { model: S(x.model, 60) || "claude-sonnet-5-5", max_tokens: Math.min(4000, parseInt(x.max_tokens || 1500, 10)), messages: x.messages.slice(0, 4) };
+          await env.AUTOREN.put(lk, String(nk + 1), { expirationTtl: 60 * 60 * 26 });
+          const r = await fetch(env.KI_URL || "https://blue-lagune-proxy.friesh.workers.dev", { method: "POST", headers: { "Content-Type": "application/json", "Origin": "https://eu-b2r.com" }, body: JSON.stringify(an) });
+          const t = await r.text();
+          return new Response(t, { status: r.status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...cors(req) } });
+        }
+
+        if (req.method === "PUT" && p === "/seite") {
+          if (status(k) === "gesperrt") return fehler(req, 403, "gesperrt", "Konto gesperrt.");
+          if (!sichtbar(k)) return fehler(req, 402, "abgelaufen", "Testphase bzw. Abo abgelaufen.");
+          const roh = await req.text();
+          if (roh.length > MAX_SEITE) return fehler(req, 413, "gross", "Seite zu groß.");
+          let x; try { x = JSON.parse(roh); } catch (e) { return fehler(req, 400, "json", "Ungültige Daten."); }
+          const s = bereinigen(x, k.slug, basis);
+          if (!s.name) s.name = k.name;
+          s.aktualisiert = new Date().toISOString();
+          await env.AUTOREN.put("seite:" + k.slug, JSON.stringify(s));
+          return json(req, { ok: true, aktualisiert: s.aktualisiert, konto: kontoOeffentlich(k) });
+        }
+
+        if (req.method === "POST" && p === "/bild") {
+          if (!sichtbar(k)) return fehler(req, 402, "abgelaufen", "Testphase bzw. Abo abgelaufen.");
+          const typ = (req.headers.get("Content-Type") || "").split(";")[0];
+          if (!["image/jpeg", "image/png", "image/webp"].includes(typ)) return fehler(req, 415, "typ", "Nur JPEG, PNG oder WebP.");
+          const buf = await req.arrayBuffer();
+          if (buf.byteLength > MAX_BILD) return fehler(req, 413, "gross", "Bild zu groß.");
+          if ((k.bilder || 0) >= MAX_BILDER) return fehler(req, 429, "viele", "Zu viele Bilder.");
+          const id = b64url(crypto.getRandomValues(new Uint8Array(9))).toLowerCase().replace(/[^a-z0-9]/g, "") + Date.now().toString(36);
+          await env.AUTOREN.put("bild:" + k.slug + ":" + id, buf, { metadata: { typ } });
+          k.bilder = (k.bilder || 0) + 1; await env.AUTOREN.put("konto:" + k.slug, JSON.stringify(k));
+          return json(req, { ok: true, url: basis + "/bild/" + k.slug + "/" + id }, 201);
+        }
+
+        if (req.method === "DELETE" && (m = p.match(/^\/bild\/([a-z0-9]{6,40})$/))) {
+          await env.AUTOREN.delete("bild:" + k.slug + ":" + m[1]);
+          k.bilder = Math.max(0, (k.bilder || 1) - 1); await env.AUTOREN.put("konto:" + k.slug, JSON.stringify(k));
+          return json(req, { ok: true });
+        }
+      }
+
+      /* ----- Verwaltung ----- */
+      if (p.startsWith("/admin")) {
+        if (!env.ADMIN_KEY || !gleich(req.headers.get("X-Admin-Key") || "", env.ADMIN_KEY)) return fehler(req, 401, "admin", "Kein Zugriff.");
+        if (req.method === "GET" && p === "/admin/konten") {
+          const out = [];
+          let cursor;
+          do {
+            const l = await env.AUTOREN.list({ prefix: "konto:", cursor });
+            for (const key of l.keys) {
+              const k = await env.AUTOREN.get(key.name, "json"); if (!k) continue;
+              const s = await env.AUTOREN.get("seite:" + k.slug, "json");
+              out.push({ ...kontoOeffentlich(k), email: k.email, notiz: k.notiz || "", bilder: k.bilder || 0, veroeffentlicht: s ? s.aktualisiert : null, aufrufe: await aufrufe(env, k.slug) });
+            }
+            cursor = l.list_complete ? null : l.cursor;
+          } while (cursor);
+          const meld = [];
+          for (const key of (await env.AUTOREN.list({ prefix: "meldung:" })).keys) meld.push({ key: key.name, ...(await env.AUTOREN.get(key.name, "json")) });
+          return json(req, { konten: out, meldungen: meld, heute: tag() });
+        }
+        if (req.method === "POST" && p === "/admin/konto") {
+          const b = await req.json().catch(() => ({}));
+          const k = await env.AUTOREN.get("konto:" + S(b.slug, 40), "json");
+          if (!k) return fehler(req, 404, "unbekannt", "Konto nicht gefunden.");
+          if (b.status === "gesperrt" || b.status === "ok") k.status = b.status;
+          if ("bezahlt_bis" in b) k.bezahlt_bis = D(b.bezahlt_bis) || null;
+          if ("test_bis" in b && D(b.test_bis)) k.test_bis = D(b.test_bis);
+          if ("plus_bis" in b) k.plus_bis = D(b.plus_bis) || null;
+          if ("notiz" in b) k.notiz = S(b.notiz, 500);
+          let schluessel;
+          if (b.neuer_schluessel) { const n = await neuerSchluessel(k.slug); schluessel = n.schluessel; k.hash = n.hash; }
+          await env.AUTOREN.put("konto:" + k.slug, JSON.stringify(k));
+          return json(req, { ok: true, konto: kontoOeffentlich(k), schluessel });
+        }
+        if (req.method === "DELETE" && (m = p.match(/^\/admin\/konto\/([a-z0-9-]{3,40})$/))) {
+          const slug = m[1];
+          for (const pre of ["bild:" + slug + ":", "aufrufe:" + slug + ":"]) for (const key of (await env.AUTOREN.list({ prefix: pre })).keys) await env.AUTOREN.delete(key.name);
+          await env.AUTOREN.delete("seite:" + slug); await env.AUTOREN.delete("konto:" + slug);
+          return json(req, { ok: true });
+        }
+        if (req.method === "POST" && p === "/admin/codes") {
+          const b = await req.json().catch(() => ({}));
+          const anzahl = Math.min(50, Math.max(1, parseInt(b.anzahl || 1, 10))), monate = Math.min(24, Math.max(1, parseInt(b.monate || 12, 10)));
+          const paket = b.paket === "basis" ? "basis" : "plus", notiz = S(b.notiz, 120), codes = [];
+          for (let i = 0; i < anzahl; i++) {
+            let c; do { c = neuerCode(); } while (await env.AUTOREN.get("code:" + c));
+            await env.AUTOREN.put("code:" + c, JSON.stringify({ paket, monate, notiz, erstellt: tag(), genutzt: null }));
+            codes.push(c);
+          }
+          return json(req, { ok: true, codes, paket, monate });
+        }
+        if (req.method === "GET" && p === "/admin/codes") {
+          const out = [];
+          let cursor;
+          do {
+            const l = await env.AUTOREN.list({ prefix: "code:", cursor });
+            for (const key of l.keys) out.push({ code: key.name.slice(5), ...(await env.AUTOREN.get(key.name, "json")) });
+            cursor = l.list_complete ? null : l.cursor;
+          } while (cursor);
+          return json(req, { codes: out.sort((a, b) => (b.erstellt || "").localeCompare(a.erstellt || "")) });
+        }
+        if (req.method === "DELETE" && (m = p.match(/^\/admin\/code\/(LZ-[A-Z0-9]{4}-[A-Z0-9]{4})$/))) { await env.AUTOREN.delete("code:" + m[1]); return json(req, { ok: true }); }
+        if (req.method === "POST" && p === "/admin/testmail") {
+          const b = await req.json().catch(() => ({}));
+          if (!env.BREVO_KEY || !env.MAIL_ABSENDER) return json(req, { ok: false, grund: "BREVO_KEY oder MAIL_ABSENDER fehlt" });
+          const ok = await mail(env, S(b.an, 160), "Test", "Test von Lesezeichen", ["Wenn Sie diese E-Mail lesen, funktioniert der Versand."]);
+          return json(req, { ok });
+        }
+        if (req.method === "POST" && p === "/admin/lauf") return json(req, { ok: true, bericht: await taeglich(env) });
+        if (req.method === "GET" && p === "/admin/status") return json(req, { brevo: !!(env.BREVO_KEY && env.MAIL_ABSENDER), stripe: !!env.STRIPE_WEBHOOK_SECRET, letzter_lauf: await env.AUTOREN.get("lauf:letzter", "json") });
+        if (req.method === "DELETE" && (m = p.match(/^\/admin\/meldung\/(.+)$/))) { await env.AUTOREN.delete(decodeURIComponent(m[1])); return json(req, { ok: true }); }
+      }
+
+      /* ----- spätere automatische Zahlungsmeldung (z. B. Digistore24/Stripe über einen Automations-Dienst) ----- */
+      if (req.method === "POST" && p === "/zahlung") {
+        if (!env.ZAHLUNG_SECRET || !gleich(url.searchParams.get("secret") || "", env.ZAHLUNG_SECRET)) return fehler(req, 401, "secret", "Kein Zugriff.");
+        const b = await req.json().catch(() => ({}));
+        const k = await env.AUTOREN.get("konto:" + S(b.slug, 40), "json");
+        if (!k) return fehler(req, 404, "unbekannt", "Konto nicht gefunden.");
+        plusMonate(k, Math.min(24, Math.max(1, parseInt(b.monate || 1, 10))));
+        if (k.status === "gesperrt" && b.entsperren) k.status = "ok";
+        await env.AUTOREN.put("konto:" + k.slug, JSON.stringify(k));
+        return json(req, { ok: true, konto: kontoOeffentlich(k) });
+      }
+
+      return fehler(req, 404, "pfad", "Unbekannter Pfad.");
+    } catch (e) {
+      return fehler(req, 500, "intern", String(e && e.message || e).slice(0, 200));
+    }
+  },
+  async scheduled(event, env, ctx) {
+    if (env.AUTOREN) ctx.waitUntil(taeglich(env));
+  },
+};
