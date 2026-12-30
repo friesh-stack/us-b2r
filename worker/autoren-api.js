@@ -60,7 +60,7 @@ function gleich(a, b) { if (!a || !b || a.length !== b.length) return false; let
 function cors(req) {
   const o = req.headers.get("Origin") || "";
   return {
-    "Access-Control-Allow-Origin": ERLAUBT.test(o) ? o : "https://eu-b2r.com",
+    "Access-Control-Allow-Origin": ERLAUBT.test(o) ? o : (new URL(req.url).pathname === "/erklaeren" ? "*" : "https://eu-b2r.com"), /* /erklaeren: auch heruntergeladene Web-Bücher (Origin null); Limit je IP */
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Key, X-Dateiname, X-Werk, X-Token",
     "Access-Control-Expose-Headers": "Content-Disposition",
@@ -635,7 +635,12 @@ export default {
         if (typeof x.system === "string") an.system = x.system.slice(0, 4000);
         await env.AUTOREN.put(lk, String(nk + 1), { expirationTtl: 60 * 60 * 26 });
         const r = await fetch(env.KI_URL || "https://blue-lagune-proxy.friesh.workers.dev", { method: "POST", headers: { "Content-Type": "application/json", "Origin": "https://eu-b2r.com" }, body: JSON.stringify(an) });
-        return new Response(await r.text(), { status: r.status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...cors(req) } });
+        const antw = await r.text();
+        if (!r.ok) {
+          await env.AUTOREN.put(lk, String(nk), { expirationTtl: 60 * 60 * 26 }); /* Fehlversuch nicht anrechnen */
+          return fehler(req, 503, "ki_pause", /usage limit|credit balance|rate_limit|overloaded/i.test(antw) ? "Die KI macht gerade eine Pause. Ihre Eingaben sind gespeichert – bitte versuchen Sie es später noch einmal." : "Die KI ist gerade nicht erreichbar. Bitte versuchen Sie es später noch einmal.");
+        }
+        return new Response(antw, { status: r.status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...cors(req) } });
       }
 
       if (req.method === "GET" && p === "/events") {
