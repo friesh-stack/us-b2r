@@ -73,10 +73,10 @@ ol.sl{margin:8px 0 0;padding-left:26px}ol.sl li{margin-bottom:10px}
 <div id="koch" role="dialog" aria-modal="true" aria-label="Kochmodus" hidden></div>
 <footer><div class="wrap">Literarisches Trio · <a href="/widerruf.html">Vertrag widerrufen</a> · <a href="/rechtliches.html#impressum">Impressum</a> · <a href="/rechtliches.html#werkzeuge">Datenschutz</a> · Rezepte und Fotos liegen nur in Ihrem Browser.</div></footer>
 
-<script src="/ws-sprache.js?v=eecc6042"></script><script>WSL.statisch()</script>
+<script src="/ws-sprache.js?v=5b5964a8"></script><script>WSL.statisch()</script>
 <script src="/mitglied.js?v=2a1e1247"></script>
 <script src="/werkstatt.js?v=c438eeac"></script>
-<script src="/buchform.js?v=4cf9103c"></script>
+<script src="/buchform.js?v=1f997910"></script>
 <script src="/buchkauf.js?v=8fd44647"></script>
 <script>
 const {$,$$,esc}=WK,db=WK.idb("lz_rezepte","rezepte"),[S,save]=WK.lager("lz_rezepte",{weg:"haus"});
@@ -177,9 +177,9 @@ async function htmlBuch(){const T=buchTitel(),A=$("#autor").value.trim();let h="
 const da=()=>{if(volle().length)return true;$("#exMsg").textContent=TR("Bitte zuerst ein Rezept erstellen.");return false};
 $("#exWeb").addEventListener("click",async()=>{if(da())WK.laden("kochbuch.html",BF.web(await htmlBuch()))});
 $("#exPrint").addEventListener("click",()=>{if(da())WK.drucken(htmlBuch)});
-const BF_OPT={ziel:"#videobuch",name:"kochbuch-video",bilder:TR("Ihre Fotos mit Kamerafahrt"),buch:async leicht=>{const t=[];if($("#vorwort").value.trim())t.push({titel:TR("Vorwort"),text:$("#vorwort").value,bilder:[]});
+const BF_OPT={ziel:"#videobuch",name:"kochbuch-video",bilder:TR("Ihre Fotos mit Kamerafahrt"),buch:async leicht=>{const t=[];if($("#vorwort").value.trim())t.push({titel:TR("Vorwort"),text:$("#vorwort").value,bilder:[],nichtKurz:true});
   for(const r of volle()){const z=zutaten(r),s=zeilen(r.schritte);t.push({titel:r.titel,text:[r.kurz,TR("Zutaten")+": "+z.map(x=>x.gr?x.gr+":":x.z).join(", ")+".",...s].filter(Boolean).map(x=>/[.!?…:]$/.test(x)?x:x+".").join(" "),web:[r.kurz,eckdaten(r),"### "+TR("Zutaten"),z.map(x=>x.gr?x.gr+":":"• "+x.z).join("\n"),"### "+TR("Zubereitung"),...s.map((x,i)=>i+1+". "+x),r.tipp?TR("Tipp")+": "+r.tipp:""].filter(Boolean).join("\n\n"),bilder:r.foto?[{src:leicht?"":await dataUrl(r.foto.blob),unter:r.titel}]:[]})}
-  return{titel:buchTitel(),autor:$("#autor").value.trim(),teile:t}}};
+  return{titel:buchTitel(),autor:$("#autor").value.trim(),kurzTitel:true,teile:t}}};
 const FEHLT=()=>zeilen($("#fehlt").value).slice(0,40);
 Kauf.init({art:"kochbuch",name:TR("Kochbuch"),knopf:TR("Kochbuch fertigstellen"),titel:()=>$("#titel").value.trim(),stufe:()=>"klein",pruefe:()=>FEHLT().length||volle().length?"":TR("Bitte erst ein Rezept erstellen oder oben Gerichte eintragen, die noch fehlen."),
  umfang:()=>{const n=FEHLT().length,v=$("#vorwort").value.trim()?0:1;return{schritte:n+v,worte:n*350+v*150}},
